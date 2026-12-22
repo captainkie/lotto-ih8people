@@ -14,6 +14,12 @@ const COUNTS = [3, 6, 9];
 
 const MODES: Array<{ key: SuggestMode; label: string; blurb: string }> = [
   {
+    key: "wheel",
+    label: "สูตรกงล้อ",
+    blurb:
+      "แยกทีละหลัก: ความถี่เลขของกงล้อหลักนั้น × รอบการหมุนจากงวดก่อน — เอียงเท่าที่ข้อมูลยืนยันได้เท่านั้น",
+  },
+  {
     key: "posterior",
     label: "คณิตศาสตร์",
     blurb: "สุ่มตาม posterior ที่ปรับตัวตามหลักฐานในข้อมูล — ไม่เอียงเข้าหา noise",
@@ -38,7 +44,7 @@ export function NumberGenerator({
   draws: Draw[];
   backtest: BacktestResult;
 }) {
-  const [mode, setMode] = useState<SuggestMode>("posterior");
+  const [mode, setMode] = useState<SuggestMode>("wheel");
   const [count, setCount] = useState(6);
   const [seed, setSeed] = useState(1);
 

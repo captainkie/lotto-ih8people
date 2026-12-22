@@ -113,6 +113,13 @@ On the real data `ρ̂ ≈ 0.91`, so the generator samples uniformly — as it s
 `suggestFirstPrize` default to this `"posterior"` mode; `"hot"` / `"overdue"` exist so the UI can
 show what those folk strategies actually score.
 
+**`wheelAnalysis` models each digit position as its own machine** ("กงล้อ"). Per wheel it fits two
+calibrated components and multiplies them: position frequency (first-prize wheels pool รางวัลที่ 1/2/3,
+same 6-digit machines, ≈16 obs/draw/position) and draw-to-draw rotation `(dₜ − dₜ₋₁) mod 10` on the
+headline number — the only footprint a repeatable spin speed could leave, since GLO publishes no
+wheel telemetry. It is the `"wheel"` suggest mode and the default on the homepage/generator. On the
+real data no wheel is distinguishable from fair, so it is ≈uniform (max weight ≈11% vs 10%).
+
 **`backtestLast2` is the referee.** Walk-forward: at each draw a strategy sees only older draws.
 `selection: "sample"` scores strategies the way the generator plays them (weighted sampling);
 `selection: "topk"` scores them the way people play a hot/overdue list (take the top N). The two
@@ -138,7 +145,9 @@ length plus newest date is not unique enough and silently served one dataset's r
 
 ### Write paths (all upsert by `date`, then `revalidatePath`)
 
-- **`/api/cron`** (`GET`) — Vercel Cron at `0 11 1,16 * *` (11:00 UTC = 18:00 Bangkok). Requires
+- **`/api/cron`** (`GET`) — Vercel Cron at `0 11 * * *` (daily, 11:00 UTC = 18:00 Bangkok). Daily, not
+  `1,16`: shifted draws (the 16 Dec 2026 draw was held on the 17th) otherwise sat missing until the
+  next run two weeks later; a no-draw day is a harmless idempotent upsert. Requires
   `Authorization: Bearer $CRON_SECRET`; the `x-vercel-cron` header alone is treated as spoofable.
   Order: GLO `getLatestLottery` (full tiers, authoritative date) → GLO archive page 1 to self-heal
   any missed draws → Sanook by canonical date, only if GLO returned nothing at all.

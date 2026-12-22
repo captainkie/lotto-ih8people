@@ -14,6 +14,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { WheelCard } from "@/components/sections/wheel-card";
 
 export function FirstPrizeSection({ draws }: { draws: Draw[] }) {
   const total = draws.length;
@@ -44,6 +45,8 @@ export function FirstPrizeSection({ draws }: { draws: Draw[] }) {
           <DigitPositionHeatmap matrix={matrix} />
         </CardContent>
       </Card>
+
+      <WheelCard draws={draws} />
 
       <Card>
         <CardHeader>

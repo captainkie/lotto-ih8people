@@ -282,13 +282,15 @@ export function fitConcentration(counts: number[]): ConcentrationFit {
   const n = counts.reduce((s, c) => s + c, 0);
   const ratio = df === 0 ? 1 : chi2 / df;
   // ρ̂ ≤ 1 → no detectable overdispersion, nothing to shrink toward: α₀ → ∞.
-  // ρ̂ is bounded above by n (attained when every draw lands in one cell), so
-  // ρ̂ = n gives α₀ = 0 — a legitimate "trust the counts completely" fit — and
-  // ρ̂ > n is unreachable, guarded only against numerical noise.
-  if (!Number.isFinite(ratio) || ratio <= 1 || n < ratio) {
+  if (!Number.isFinite(ratio) || ratio <= 1) {
     return { chi2, df, ratio, alpha0: Infinity, uniform: true };
   }
-  return { chi2, df, ratio, alpha0: (n - ratio) / (ratio - 1), uniform: false };
+  // ρ̂ is bounded above by n (attained when every draw lands in one cell), where
+  // α₀ = 0 — "trust the counts completely". Floating-point error can nudge ρ̂ a hair
+  // past n in exactly that case, so clamp: treating it as uniform would invert the
+  // strongest possible evidence into none at all.
+  const r = Math.min(ratio, n);
+  return { chi2, df, ratio, alpha0: (n - r) / (r - 1), uniform: false };
 }
 
 /**
@@ -313,10 +315,20 @@ export type SuggestMode =
   /** Favour frequently-drawn values (superstition mode; backtests below chance). */
   | "hot"
   /** Favour long-absent values (superstition mode; backtests below chance). */
-  | "overdue";
+  | "overdue"
+  /**
+   * Per-wheel model: each digit position is its own machine, so fit each position's
+   * digit frequency and its draw-to-draw rotation ("spin") separately, both
+   * calibrated. See {@link wheelAnalysis}.
+   */
+  | "wheel";
 
 /** Sampling weights over the 100 last-2 pairs for a given mode. */
 function last2Weights(draws: Draw[], mode: SuggestMode): number[] {
+  if (mode === "wheel") {
+    const [tens, units] = wheelAnalysis(draws, "last2").map((p) => p.next);
+    return Array.from({ length: 100 }, (_, v) => tens[Math.floor(v / 10)] * units[v % 10]);
+  }
   const counts = last2Frequency(draws).map((f) => f.count);
   if (mode === "posterior") return posteriorPredictive(counts);
   if (mode === "hot") return normalizeScores(counts).map((s) => s + EPSILON);
@@ -378,6 +390,11 @@ export function suggestFirstPrize(
   const mode = opts.mode ?? "posterior";
   const seed = opts.seed ?? draws.length;
   const rng = mulberry32(seed);
+  if (mode === "wheel") {
+    return wheelAnalysis(draws, "first")
+      .map((p) => weightedPick(p.next, rng).toString())
+      .join("");
+  }
   const positions = digitFrequencyByPosition(draws);
   let out = "";
   for (let pos = 0; pos < 6; pos++) {
@@ -393,6 +410,153 @@ export function suggestFirstPrize(
 }
 
 // ---------------------------------------------------------------------------
+// Per-wheel model
+//
+// Each digit of a Thai prize is drawn by its own wheel (one machine per position),
+// so a physical defect would show up per position, not in the pooled numbers. Two
+// footprints are measurable from the results alone:
+//
+//   1. Position frequency — a worn or weighted wheel favours some digits. Tested per
+//      position, pooling every 6-digit prize drawn on the same wheels (รางวัลที่ 1/2/3),
+//      which gives ~16 observations per position per draw instead of 1.
+//   2. Rotation ("spin") — we cannot see the wheel's speed: GLO publishes no telemetry.
+//      But if a wheel spun at a repeatable speed and stopped by friction, it would land
+//      a repeatable number of slots past where it stopped last time, making the shift
+//      `(dₜ − dₜ₋₁) mod 10` non-uniform. That is the only trace spin speed can leave in
+//      the record, so that is what is tested.
+//
+// Both use the same self-calibrating Dirichlet fit as the pair posterior: a position
+// whose counts are no more uneven than chance gets exactly uniform weights, so the
+// combined model can only tilt where the data itself supports a tilt.
+// ---------------------------------------------------------------------------
+
+/** Which machine set to analyse. */
+export type WheelTarget = "first" | "last2";
+
+/** Thai position names, most significant first. */
+const POSITION_LABELS: Record<WheelTarget, string[]> = {
+  first: ["หลักแสน", "หลักหมื่น", "หลักพัน", "หลักร้อย", "หลักสิบ", "หลักหน่วย"],
+  last2: ["หลักสิบ", "หลักหน่วย"],
+};
+
+/** One wheel's analysis. Every 10-long vector is indexed by digit (or shift) `0`–`9`. */
+export interface WheelPosition {
+  /** Thai position name, e.g. `หลักแสน`. */
+  label: string;
+  /** Digit counts on this wheel. */
+  counts: number[];
+  /** Observations behind `counts`. */
+  observations: number;
+  /** Most frequent digit (lowest digit on ties). */
+  topDigit: number;
+  /** Goodness-of-fit of `counts` vs uniform. */
+  freqTest: ChiSquareResult;
+  /** Calibrated frequency weights (posterior predictive); uniform when `freqTest` is flat. */
+  freqWeights: number[];
+  /** Counts of the draw-to-draw rotation `(dₜ − dₜ₋₁) mod 10`. */
+  shiftCounts: number[];
+  /** Most frequent rotation (lowest on ties). */
+  topShift: number;
+  /** Goodness-of-fit of `shiftCounts` vs uniform. */
+  shiftTest: ChiSquareResult;
+  /** Calibrated rotation weights; uniform when `shiftTest` is flat. */
+  shiftWeights: number[];
+  /** This wheel's digit in the newest draw, or `null` with no data. */
+  last: number | null;
+  /**
+   * Predicted distribution of the next digit on this wheel:
+   * `next[d] ∝ freqWeights[d] · shiftWeights[(d − last) mod 10]`. Sums to 1.
+   */
+  next: number[];
+}
+
+/** Digit at `pos` of `s`, or `-1` when it is not a digit. */
+function digitAt(s: string, pos: number): number {
+  const d = s.charCodeAt(pos) - 48;
+  return d >= 0 && d <= 9 ? d : -1;
+}
+
+/** Index of the largest entry (lowest index on ties). */
+function argmax(values: number[]): number {
+  let best = 0;
+  for (let i = 1; i < values.length; i++) if (values[i] > values[best]) best = i;
+  return best;
+}
+
+/**
+ * Combine calibrated frequency and rotation weights for the next digit on a wheel.
+ * Both factors are exactly uniform when their test is flat, so the product is too.
+ */
+function combineWheel(freqWeights: number[], shiftWeights: number[], last: number | null): number[] {
+  const raw = freqWeights.map((f, d) =>
+    last === null ? f : f * shiftWeights[(d - last + 10) % 10]
+  );
+  const total = raw.reduce((s, w) => s + w, 0);
+  return total > 0 ? raw.map((w) => w / total) : raw.map(() => 1 / raw.length);
+}
+
+/**
+ * Per-wheel frequency and rotation analysis for the first-prize wheels (6) or the
+ * last-2 wheels (2). Pure: derived only from `draws`.
+ *
+ * - Frequency on the first-prize wheels pools รางวัลที่ 1, 2 and 3 (same 6-digit
+ *   machines); draws without the extra tiers contribute their first prize only.
+ * - Rotation is measured on the headline number only (รางวัลที่ 1 / เลขท้าย 2 ตัว),
+ *   between consecutive draws, because that is the one number per draw whose
+ *   position in the drawing sequence is fixed.
+ */
+export function wheelAnalysis(draws: Draw[], target: WheelTarget): WheelPosition[] {
+  const labels = POSITION_LABELS[target];
+  const width = labels.length;
+  const oldestFirst = sortedNewestFirst(draws).reverse();
+  const headline = (d: Draw) => (target === "first" ? d.firstPrize : d.last2);
+
+  const counts = labels.map(() => new Array<number>(10).fill(0));
+  const shifts = labels.map(() => new Array<number>(10).fill(0));
+  const last: Array<number | null> = labels.map(() => null);
+
+  for (const d of oldestFirst) {
+    const numbers =
+      target === "first" ? [d.firstPrize, ...d.second, ...d.third] : [d.last2];
+    for (const n of numbers) {
+      if (n.length !== width) continue;
+      for (let pos = 0; pos < width; pos++) {
+        const digit = digitAt(n, pos);
+        if (digit >= 0) counts[pos][digit] += 1;
+      }
+    }
+    const h = headline(d);
+    if (h.length !== width) continue;
+    for (let pos = 0; pos < width; pos++) {
+      const digit = digitAt(h, pos);
+      if (digit < 0) continue;
+      const prev = last[pos];
+      if (prev !== null) shifts[pos][(digit - prev + 10) % 10] += 1;
+      last[pos] = digit;
+    }
+  }
+
+  return labels.map((label, pos) => {
+    const freqWeights = posteriorPredictive(counts[pos]);
+    const shiftWeights = posteriorPredictive(shifts[pos]);
+    return {
+      label,
+      counts: counts[pos],
+      observations: counts[pos].reduce((s, c) => s + c, 0),
+      topDigit: argmax(counts[pos]),
+      freqTest: chiSquareFromCounts(counts[pos]),
+      freqWeights,
+      shiftCounts: shifts[pos],
+      topShift: argmax(shifts[pos]),
+      shiftTest: chiSquareFromCounts(shifts[pos]),
+      shiftWeights,
+      last: last[pos],
+      next: combineWheel(freqWeights, shiftWeights, last[pos]),
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Backtesting
 //
 // Walk-forward evaluation of last-2 strategies: at each draw `t` a strategy sees
@@ -402,7 +566,14 @@ export function suggestFirstPrize(
 // ---------------------------------------------------------------------------
 
 /** Identifier for a backtested last-2 strategy. */
-export type BacktestKey = "posterior" | "uniform" | "hot" | "overdue" | "ewma" | "legacy";
+export type BacktestKey =
+  | "posterior"
+  | "wheel"
+  | "uniform"
+  | "hot"
+  | "overdue"
+  | "ewma"
+  | "legacy";
 
 /**
  * How a strategy turns its score vector into the `count` numbers it plays.
@@ -479,6 +650,7 @@ function hashSequence(seq: number[]): string {
 
 const BACKTEST_LABELS: Record<BacktestKey, string> = {
   posterior: "สูตรใหม่ (Bayesian ปรับตัวเอง)",
+  wheel: "สูตรกงล้อ (รายหลัก + รอบหมุน)",
   uniform: "สุ่มเท่ากันทุกเลข (เส้นฐาน)",
   hot: "เลขฮอต — ออกบ่อยสุด",
   overdue: "เลขไม่ออกนาน (overdue)",
@@ -577,7 +749,9 @@ export function backtestLast2(
   const memo = backtestCache.get(cacheKey);
   if (memo) return memo;
 
-  const keys: BacktestKey[] = ["posterior", "uniform", "hot", "overdue", "ewma", "legacy"];
+  const keys: BacktestKey[] = [
+    "posterior", "wheel", "uniform", "hot", "overdue", "ewma", "legacy",
+  ];
   const hits: Record<string, number> = Object.fromEntries(keys.map((k) => [k, 0]));
   let trials = 0;
 
@@ -586,6 +760,9 @@ export function backtestLast2(
   const lastSeen = new Array<number>(100).fill(-1);
   const ewmaWeights = new Array<number>(100).fill(0);
   const ewmaDecay = Math.exp(-Math.LN2 / 24);
+  // Per-wheel state for the last-2 machines: [tens, units].
+  const wheelCounts = [new Array<number>(10).fill(0), new Array<number>(10).fill(0)];
+  const wheelShifts = [new Array<number>(10).fill(0), new Array<number>(10).fill(0)];
   // One independent stream per (strategy, repetition) so none can perturb another.
   const rngs = Object.fromEntries(
     keys.map((k, i) => [
@@ -603,8 +780,18 @@ export function backtestLast2(
       const hotScore = normalizeScores(counts);
       const overdueScore = normalizeScores(gaps);
 
+      const prev = t > 0 ? seq[t - 1] : null;
+      const [tens, units] = [0, 1].map((w) =>
+        combineWheel(
+          posteriorPredictive(wheelCounts[w]),
+          posteriorPredictive(wheelShifts[w]),
+          prev === null ? null : w === 0 ? Math.floor(prev / 10) : prev % 10
+        )
+      );
+
       const scores: Record<BacktestKey, number[]> = {
         posterior: posteriorPredictive(counts),
+        wheel: Array.from({ length: 100 }, (_, v) => tens[Math.floor(v / 10)] * units[v % 10]),
         uniform: new Array<number>(100).fill(1 / 100),
         hot: hotScore.map((h) => h + EPSILON),
         overdue: overdueScore.map((g) => g + EPSILON),
@@ -626,6 +813,14 @@ export function backtestLast2(
     }
 
     // Observe draw t.
+    const digits = [Math.floor(seq[t] / 10), seq[t] % 10];
+    for (let w = 0; w < 2; w++) {
+      wheelCounts[w][digits[w]] += 1;
+      if (t > 0) {
+        const prevDigit = w === 0 ? Math.floor(seq[t - 1] / 10) : seq[t - 1] % 10;
+        wheelShifts[w][(digits[w] - prevDigit + 10) % 10] += 1;
+      }
+    }
     counts[seq[t]] += 1;
     lastSeen[seq[t]] = t;
     for (let v = 0; v < 100; v++) ewmaWeights[v] *= ewmaDecay;
