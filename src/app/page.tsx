@@ -7,6 +7,7 @@ import {
   overdueLast2,
   suggestFirstPrize,
   suggestLast2,
+  wheelAnalysis,
 } from "@/lib/stats";
 import { formatThaiDate, formatThaiDateShort } from "@/lib/format";
 import { NumberBall } from "@/components/number-ball";
@@ -69,13 +70,15 @@ export default async function Home() {
   const hottest = [...freq].sort((a, b) => b.count - a.count)[0];
   const mostOverdue = overdueLast2(draws)[0];
   const fit = fitConcentration(freq.map((f) => f.count));
+  const wheels = [...wheelAnalysis(draws, "first"), ...wheelAnalysis(draws, "last2")];
+  const wheelTilt = Math.max(...wheels.map((w) => Math.max(...w.next)));
   // Walk-forward scoreline for every strategy the generator offers (server-side; deterministic).
   const backtest = backtestLast2(draws, { count: 6 });
 
   // Deterministic, stats-weighted recommendation (stable per data update).
   const seed = total;
-  const sugFirst = suggestFirstPrize(draws, { seed }).split("");
-  const sugLast2 = suggestLast2(draws, { count: 6, seed });
+  const sugFirst = suggestFirstPrize(draws, { seed, mode: "wheel" }).split("");
+  const sugLast2 = suggestLast2(draws, { count: 6, seed, mode: "wheel" });
 
   const recent = draws.slice(0, 60).reverse();
 
@@ -142,8 +145,10 @@ export default async function Home() {
               ) : null}
             </CardTitle>
             <CardDescription>
-              สุ่มจาก posterior แบบ Bayesian ที่ปรับความเชื่อตามหลักฐานในข้อมูลเอง
-              (α₀ {fit.uniform ? "= ∞ → เท่ากันทุกเลข" : `= ${Math.round(fit.alpha0).toLocaleString()}`})
+              สูตรกงล้อ: ความถี่เลขรายหลัก × รอบการหมุนของกงล้อแต่ละหลัก
+              ผ่าน Bayesian ที่ปรับความเชื่อตามหลักฐานในข้อมูลเอง (กงล้อที่เอียงสุดให้น้ำหนัก{" "}
+              {(100 * wheelTilt).toFixed(1)}% เทียบ 10%; คู่เลข α₀{" "}
+              {fit.uniform ? "= ∞" : `= ${Math.round(fit.alpha0).toLocaleString()}`})
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">

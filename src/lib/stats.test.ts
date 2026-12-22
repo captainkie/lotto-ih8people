@@ -21,6 +21,7 @@ import {
   gapHazardLast2,
   couponCollectorDraws,
   expectedReturn,
+  wheelAnalysis,
 } from "./stats";
 
 /** Build a draw with sensible defaults; dates auto-descend (newest-first). */
@@ -367,7 +368,7 @@ describe("suggestLast2 / suggestFirstPrize modes", () => {
   ]);
 
   it("returns distinct valid pairs in every mode", () => {
-    for (const mode of ["posterior", "hot", "overdue"] as const) {
+    for (const mode of ["posterior", "hot", "overdue", "wheel"] as const) {
       const picks = suggestLast2(draws, { count: 6, mode, seed: 3 });
       expect(picks).toHaveLength(6);
       expect(new Set(picks).size).toBe(6);
@@ -376,7 +377,7 @@ describe("suggestLast2 / suggestFirstPrize modes", () => {
   });
 
   it("returns a 6-digit string in every mode for the first prize", () => {
-    for (const mode of ["posterior", "hot", "overdue"] as const) {
+    for (const mode of ["posterior", "hot", "overdue", "wheel"] as const) {
       expect(suggestFirstPrize(draws, { mode, seed: 3 })).toMatch(/^\d{6}$/);
     }
   });
@@ -421,7 +422,7 @@ describe("backtestLast2", () => {
 
   it("scores every strategy over the same trials with valid rates", () => {
     const res = backtestLast2(randomSeries(300, 2), { count: 6, warmup: 100, reps: 3 });
-    expect(res.rows).toHaveLength(6);
+    expect(res.rows).toHaveLength(7);
     expect(res.trials).toBe(200);
     expect(res.baseline).toBeCloseTo(0.06, 12);
     for (const r of res.rows) {
@@ -548,5 +549,117 @@ describe("couponCollectorDraws / expectedReturn", () => {
   it("turns a payout multiple into an expected return per unit staked", () => {
     expect(expectedReturn(90)).toBeCloseTo(0.9, 12);
     expect(expectedReturn(100)).toBeCloseTo(1, 12); // break-even
+  });
+});
+
+describe("fitConcentration edge cases", () => {
+  it("treats a single observation as uniform rather than 0/0", () => {
+    for (const k of [3, 10, 100]) {
+      const counts = new Array<number>(k).fill(0);
+      counts[0] = 1;
+      const fit = fitConcentration(counts);
+      expect(fit.uniform).toBe(true);
+      expect(fit.alpha0).toBe(Infinity);
+    }
+  });
+
+  it("trusts the counts completely when every observation is in one cell", () => {
+    const fit = fitConcentration([0, 0, 0, 199, 0, 0, 0, 0, 0, 0]);
+    expect(fit.uniform).toBe(false);
+    expect(fit.alpha0).toBeCloseTo(0, 6);
+  });
+});
+
+describe("wheelAnalysis", () => {
+  /** Newest-first draws from oldest-first first prizes / last-2s. */
+  function chrono(items: Array<Partial<Draw>>): Draw[] {
+    return items
+      .map((it, i) => ({
+        ...draw(it.last2 ?? "00", it.firstPrize ?? "000000",
+          new Date(Date.UTC(2010, 0, 1 + i)).toISOString().slice(0, 10)),
+        ...it,
+      }))
+      .reverse();
+  }
+
+  it("pools รางวัลที่ 1/2/3 per position and measures rotation on the headline only", () => {
+    const draws = chrono([
+      { firstPrize: "100000", second: ["200000"], third: ["300000"] },
+      { firstPrize: "400000" },
+    ]);
+    const [first] = wheelAnalysis(draws, "first");
+    expect(first.label).toBe("หลักแสน");
+    expect(first.observations).toBe(4);
+    expect([1, 2, 3, 4].map((d) => first.counts[d])).toEqual([1, 1, 1, 1]);
+    // Only the headline rotates: 1 → 4 is a shift of 3, and nothing else counts.
+    expect(first.shiftCounts[3]).toBe(1);
+    expect(first.shiftCounts.reduce((a, b) => a + b, 0)).toBe(1);
+    expect(first.last).toBe(4);
+  });
+
+  it("wraps rotation modulo 10", () => {
+    const [tens, units] = wheelAnalysis(chrono([{ last2: "98" }, { last2: "01" }]), "last2");
+    expect(tens.shiftCounts[1]).toBe(1); // 9 → 0
+    expect(units.shiftCounts[3]).toBe(1); // 8 → 1
+  });
+
+  it("collapses to exactly uniform when every wheel is fair", () => {
+    // De Bruijn B(10, 2): every ordered digit pair occurs exactly once, so every
+    // rotation occurs exactly 10 times and every digit ~10 times.
+    const db: number[] = [];
+    const a = new Array<number>(20).fill(0);
+    const gen = (t: number, p: number): void => {
+      if (t > 2) {
+        if (2 % p === 0) for (let j = 1; j <= p; j++) db.push(a[j]);
+        return;
+      }
+      a[t] = a[t - p];
+      gen(t + 1, p);
+      for (let j = a[t - p] + 1; j < 10; j++) {
+        a[t] = j;
+        gen(t + 1, t);
+      }
+    };
+    gen(1, 1);
+    const walk = [...db, db[0]];
+    const seq = walk.map((d) => ({ last2: `${d}${d}` }));
+    for (const w of wheelAnalysis(chrono(seq), "last2")) {
+      expect(w.freqTest.distinguishable).toBe(false);
+      for (const p of w.next) expect(p).toBeCloseTo(0.1, 2);
+    }
+  });
+
+  it("DETECTS a wheel that always rotates a fixed amount", () => {
+    // Units wheel lands exactly 3 slots past its last stop every draw.
+    const seq = Array.from({ length: 200 }, (_, i) => ({
+      last2: `${(i * 7) % 10}${(i * 3) % 10}`,
+    }));
+    const draws = chrono(seq);
+    const [, units] = wheelAnalysis(draws, "last2");
+    expect(units.topShift).toBe(3);
+    expect(units.shiftTest.distinguishable).toBe(true);
+    // Predicted next digit = last + 3.
+    expect(units.next.indexOf(Math.max(...units.next))).toBe((units.last! + 3) % 10);
+    expect(Math.max(...units.next)).toBeGreaterThan(0.5);
+    // ...and the walk-forward referee agrees there is a real edge.
+    const res = backtestLast2(draws, { count: 6, warmup: 50, reps: 5, selection: "topk" });
+    const wheel = res.rows.find((r) => r.key === "wheel")!;
+    const uniform = res.rows.find((r) => r.key === "uniform")!;
+    expect(wheel.rate).toBeGreaterThan(uniform.rate + 0.3);
+  });
+
+  it("next sums to 1 for every wheel and handles empty input", () => {
+    const draws = series([{ last2: "07" }, { last2: "42" }, { last2: "13" }]);
+    for (const t of ["first", "last2"] as const) {
+      for (const w of wheelAnalysis(draws, t)) {
+        expect(w.next.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 10);
+      }
+    }
+    const empty = wheelAnalysis([], "first");
+    expect(empty).toHaveLength(6);
+    for (const w of empty) {
+      expect(w.last).toBeNull();
+      for (const p of w.next) expect(p).toBeCloseTo(0.1, 12);
+    }
   });
 });
