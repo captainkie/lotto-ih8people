@@ -552,6 +552,24 @@ describe("couponCollectorDraws / expectedReturn", () => {
   });
 });
 
+describe("fitConcentration edge cases", () => {
+  it("treats a single observation as uniform rather than 0/0", () => {
+    for (const k of [3, 10, 100]) {
+      const counts = new Array<number>(k).fill(0);
+      counts[0] = 1;
+      const fit = fitConcentration(counts);
+      expect(fit.uniform).toBe(true);
+      expect(fit.alpha0).toBe(Infinity);
+    }
+  });
+
+  it("trusts the counts completely when every observation is in one cell", () => {
+    const fit = fitConcentration([0, 0, 0, 199, 0, 0, 0, 0, 0, 0]);
+    expect(fit.uniform).toBe(false);
+    expect(fit.alpha0).toBeCloseTo(0, 6);
+  });
+});
+
 describe("wheelAnalysis", () => {
   /** Newest-first draws from oldest-first first prizes / last-2s. */
   function chrono(items: Array<Partial<Draw>>): Draw[] {

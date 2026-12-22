@@ -282,7 +282,9 @@ export function fitConcentration(counts: number[]): ConcentrationFit {
   const n = counts.reduce((s, c) => s + c, 0);
   const ratio = df === 0 ? 1 : chi2 / df;
   // ρ̂ ≤ 1 → no detectable overdispersion, nothing to shrink toward: α₀ → ∞.
-  if (!Number.isFinite(ratio) || ratio <= 1) {
+  // A single observation has ρ̂ = n = 1 exactly, which float error can push just past
+  // 1; it carries no evidence of overdispersion either, and would otherwise hit 0/0.
+  if (!Number.isFinite(ratio) || ratio <= 1 || n <= 1) {
     return { chi2, df, ratio, alpha0: Infinity, uniform: true };
   }
   // ρ̂ is bounded above by n (attained when every draw lands in one cell), where
